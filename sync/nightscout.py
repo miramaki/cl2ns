@@ -28,6 +28,12 @@ WOBBLE_TOLERANCE_MS = 10000
 # that delivered nothing, nor for a slot used by an auto-correction instead.
 SMARTGUARD_SLOT_MS = 300_000
 SMARTGUARD_MAX_FILL_MS = 6 * 3600_000
+# cl2ns derives the sensor start from the remaining sensor time, which moves by a minute or more
+# between polls; one sensor change is one event however far its computed time drifts.
+SENSOR_CHANGE_TOLERANCE_MS = 6 * 3600_000
+# A 0 U slot is only filled when the recorded SmartGuard state covers the gap without a hole
+# longer than this (polls are 5 minutes apart).
+MODE_HISTORY_MAX_HOLE_MS = 15 * 60_000
 
 
 class NightscoutError(Exception):
@@ -167,10 +173,13 @@ class NightscoutUploader:
         self.data_dir = data_dir
         self.cache_file_path = os.path.join(data_dir, "ns_dedup_cache.json")
         self.sent_file_path = os.path.join(data_dir, "ns_sent_treatments.json")
+        self.mode_file_path = os.path.join(data_dir, "ns_mode_history.json")
 
         self.fingerprints: dict[str, str] = {}
         # Timestamp-free treatment key -> [[event epoch ms, sent-at ISO], ...]
         self.sent_treatments: dict[str, list] = {}
+        # SmartGuard state per poll: [[device epoch ms, shield state, suspended], ...]
+        self.mode_history: list = []
         self._cache_loaded = False
         self._http_client = None
 
@@ -213,13 +222,21 @@ class NightscoutUploader:
             except Exception as e:
                 _LOGGER.warning(f"Could not load sent-treatments cache, starting fresh: {e}")
                 self.sent_treatments = {}
+        if os.path.exists(self.mode_file_path):
+            try:
+                async with aiofiles.open(self.mode_file_path, "r") as f:
+                    self.mode_history = json.loads(await f.read())
+            except Exception as e:
+                _LOGGER.warning(f"Could not load mode history, starting fresh: {e}")
+                self.mode_history = []
         self._cache_loaded = True
 
     async def save_cache(self):
         """Atomically persist deduplication cache."""
         os.makedirs(self.data_dir, exist_ok=True)
         for path, payload in ((self.cache_file_path, self.fingerprints),
-                              (self.sent_file_path, self.sent_treatments)):
+                              (self.sent_file_path, self.sent_treatments),
+                              (self.mode_file_path, self.mode_history)):
             tmp_file = path + ".tmp"
             try:
                 async with aiofiles.open(tmp_file, "w") as f:
@@ -253,6 +270,9 @@ class NightscoutUploader:
                 fresh_sent[key] = kept
         self.sent_treatments = fresh_sent
 
+        cutoff_ms = cutoff.timestamp() * 1000
+        self.mode_history = [e for e in self.mode_history if isinstance(e, list) and e and e[0] > cutoff_ms]
+
     @staticmethod
     def _treatment_key(entry: dict) -> str:
         """Timestamp-free identity of a treatment: type, amounts and notes.
@@ -274,9 +294,16 @@ class NightscoutUploader:
             norm(entry.get("absolute")),
             norm(entry.get("duration")),
             norm(entry.get("glucose")),
-            norm(entry.get("notes")),
+            # Sensor Change notes carry the remaining sensor time and change every poll.
+            "" if entry.get("eventType") == "Sensor Change" else norm(entry.get("notes")),
         )
         return hashlib.sha256("|".join(fields).encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _tolerance_ms(entry: dict) -> int:
+        if entry.get("eventType") == "Sensor Change":
+            return SENSOR_CHANGE_TOLERANCE_MS
+        return WOBBLE_TOLERANCE_MS
 
     def _sent_within_tolerance(self, entry: dict) -> bool:
         """True if the same treatment was already sent with a timestamp within the wobble window."""
@@ -284,7 +311,7 @@ class NightscoutUploader:
         if not isinstance(epoch_ms, (int, float)):
             return False
         for sent_ms, _ in self.sent_treatments.get(self._treatment_key(entry), []):
-            if abs(sent_ms - epoch_ms) <= WOBBLE_TOLERANCE_MS:
+            if abs(sent_ms - epoch_ms) <= self._tolerance_ms(entry):
                 return True
         return False
 
@@ -307,8 +334,8 @@ class NightscoutUploader:
 
         params = {
             "find[eventType]": entry.get("eventType", ""),
-            "find[created_at][$gte]": iso_utc(epoch_ms - WOBBLE_TOLERANCE_MS),
-            "find[created_at][$lte]": iso_utc(epoch_ms + WOBBLE_TOLERANCE_MS),
+            "find[created_at][$gte]": iso_utc(epoch_ms - self._tolerance_ms(entry)),
+            "find[created_at][$lte]": iso_utc(epoch_ms + self._tolerance_ms(entry)),
             "count": 20,
         }
         try:
@@ -635,70 +662,16 @@ class NightscoutUploader:
             except Exception as e:
                 _LOGGER.debug(f"Could not calculate sensor start treatment: {e}")
 
-        # Diagnostic (Holden deploy branch only): what CareLink sends for SmartGuard slots.
-        # Counts and field names only, no values.
-        try:
-            type_counts = {}
-            ab_keys, ab_zero, ab_missing = set(), 0, 0
-            for m in markers:
-                m_type = m.get("type", "?")
-                type_counts[m_type] = type_counts.get(m_type, 0) + 1
-                if m_type == "AUTO_BASAL_DELIVERY":
-                    vals = m.get("data", {}).get("dataValues", {}) or {}
-                    ab_keys.update(vals.keys())
-                    if "bolusAmount" not in vals:
-                        ab_missing += 1
-                    elif float(vals.get("bolusAmount") or 0) == 0:
-                        ab_zero += 1
-            _LOGGER.info(
-                f"Marker diagnostic: types={dict(sorted(type_counts.items()))} | "
-                f"AUTO_BASAL_DELIVERY zero={ab_zero} no_amount={ab_missing} fields={sorted(ab_keys)}"
-            )
-            # Bolus markers: field names and categorical values only, no amounts. A marker is
-            # logged on its own when it is not a plain finished bolus (delivered != programmed,
-            # or any extended/duration field present, or a non-default bolus type).
-            ins = [m for m in markers if m.get("type") == "INSULIN"]
-            ins_keys, ins_types = set(), {}
-            for m in ins:
-                vals = m.get("data", {}).get("dataValues", {}) or {}
-                ins_keys.update(vals.keys())
-                cat = f"{vals.get('bolusType', '-')}/{vals.get('activationType', '-')}"
-                ins_types[cat] = ins_types.get(cat, 0) + 1
-            _LOGGER.info(f"Marker diagnostic: INSULIN n={len(ins)} types={ins_types} fields={sorted(ins_keys)}")
-            for m in ins:
-                vals = m.get("data", {}).get("dataValues", {}) or {}
-                def same(a, b):
-                    if a not in vals or b not in vals:
-                        return "n/a"
-                    try:
-                        return str(float(vals[a]) == float(vals[b]))
-                    except (TypeError, ValueError):
-                        return "?"
-                extended = sorted(k for k in vals if "xtended" in k or "uration" in k or "quare" in k)
-                fast_same = same("deliveredFastAmount", "programmedFastAmount")
-                ext_same = same("deliveredExtendedAmount", "programmedExtendedAmount")
-                plain = fast_same in ("True", "n/a") and not extended
-                if not plain:
-                    flags = {k: v for k, v in vals.items()
-                             if isinstance(v, bool) or (isinstance(v, str) and not v.replace(".", "", 1).isdigit())}
-                    _LOGGER.info(
-                        f"Marker diagnostic: INSULIN {m.get('timestamp') or m.get('dateTime')} "
-                        f"fast_delivered==programmed={fast_same} ext_delivered==programmed={ext_same} "
-                        f"extended_fields={extended} flags={json.dumps(flags, default=str)[:300]}"
-                    )
-
-            # Mode-change and suspend markers in full (status values, no amounts), oldest first.
-            for m in sorted((m for m in markers if m.get("type") in ("AUTO_MODE_STATUS", "LOW_GLUCOSE_SUSPENDED")),
-                            key=lambda m: str(m.get("dateTime") or m.get("timestamp") or "")):
-                other = {k: v for k, v in m.items() if k not in ("data", "type", "views", "displayTime")}
-                data_other = {k: v for k, v in (m.get("data") or {}).items() if k != "dataValues"}
-                _LOGGER.info(
-                    f"Marker diagnostic: {m.get('type')} "
-                    f"dataValues={json.dumps(m.get('data', {}).get('dataValues', {}), default=str)[:400]} "
-                    f"data={json.dumps(data_other, default=str)[:200]} marker={json.dumps(other, default=str)[:200]}"
-                )
-        except Exception as e:
-            _LOGGER.debug(f"Marker diagnostic failed: {e}")
+        # Boluses still being delivered: their delivered amount grows from poll to poll, so they are
+        # posted once finished (and a meal next to one waits with it, so the two still merge).
+        in_progress = []
+        for m in markers:
+            if m.get("type") == "INSULIN" and (m.get("data", {}).get("dataValues", {}) or {}).get("completed") is False:
+                ts_field = m.get("dateTime") or m.get("timestamp") or m.get("datetime")
+                try:
+                    in_progress.append(self._parse_timestamp(ts_field, tz)[0])
+                except Exception:
+                    pass
 
         # 2. Carelink Event Markers
         for m in markers:
@@ -729,6 +702,11 @@ class NightscoutUploader:
 
                 data_vals = m.get("data", {}).get("dataValues", {})
 
+                if m_type in ("INSULIN", "MEAL") and any(
+                    abs(epoch_ms - t) <= WOBBLE_TOLERANCE_MS for t in in_progress
+                ):
+                    continue
+
                 if m_type == "INSULIN":
                     activation_type = data_vals.get("activationType")
                     if activation_type == "AUTOCORRECTION":
@@ -737,7 +715,8 @@ class NightscoutUploader:
                     else:
                         treatment["eventType"] = "Bolus Wizard"
                     amount = data_vals.get("deliveredFastAmount", data_vals.get("programmedFastAmount", 0))
-                    treatment["insulin"] = float(amount or 0)
+                    extended = data_vals.get("deliveredExtendedAmount", data_vals.get("programmedExtendedAmount", 0))
+                    treatment["insulin"] = round(float(amount or 0) + float(extended or 0), 3)
                 elif m_type == "MEAL":
                     treatment["eventType"] = "Carb Correction"
                     treatment["carbs"] = int(float(data_vals.get("amount", 0)))
@@ -886,6 +865,8 @@ class NightscoutUploader:
                 continue
             if any(a < t < b for t in boundaries):
                 continue
+            if not self._smartguard_on_throughout(a, b):
+                continue
             if gap > SMARTGUARD_MAX_FILL_MS:
                 _LOGGER.info(f"SmartGuard gap of {gap / 60000:.0f} min not filled (over limit)")
                 continue
@@ -908,6 +889,32 @@ class NightscoutUploader:
                     out.append(zero_basal(start, round((t - start) / 60000, 1), "Suspended on low glucose"))
                 start = None
         return out
+
+    def _smartguard_on_throughout(self, start_ms: int, end_ms: int) -> bool:
+        """True if the recorded per-poll state shows SmartGuard AUTO_BASAL across the whole span.
+
+        CareLink sends no delivery marker in Safe Basal or with SmartGuard off either, so a gap is
+        only 0 U when the pump was in AUTO_BASAL throughout. No record (bridge down, history lost)
+        means unknown: the gap is not filled.
+        """
+        inside = [e for e in self.mode_history if start_ms <= e[0] <= end_ms]
+        if not inside or any(e[1] != "AUTO_BASAL" for e in inside):
+            return False
+        times = [start_ms] + sorted(e[0] for e in inside) + [end_ms]
+        return max(b - a for a, b in zip(times, times[1:])) <= MODE_HISTORY_MAX_HOLE_MS
+
+    def _record_mode(self, data: dict, tz: ZoneInfo):
+        state = (data.get("therapyAlgorithmState") or {}).get("autoModeShieldState")
+        ts_field = data.get("lastMedicalDeviceDataUpdateServerTime") or data.get("medicalDeviceTime")
+        if not state or not ts_field:
+            return
+        try:
+            epoch_ms = self._parse_timestamp(ts_field, tz)[0]
+        except Exception:
+            return
+        if not any(e[0] == epoch_ms for e in self.mode_history):
+            self.mode_history.append([epoch_ms, state, bool(data.get("pumpSuspended", False))])
+            self.mode_history.sort(key=lambda e: e[0])
 
     @staticmethod
     def _find_meal_bolus_partner(merged: dict, t: dict) -> str | None:
@@ -959,6 +966,8 @@ class NightscoutUploader:
         self.purge_expired_cache()
 
         results = {}
+
+        self._record_mode(data, tz)
 
         # 1. Device Status (Pump, Sensor, Conduit)
         ds_items = self._build_device_status(data, tz)

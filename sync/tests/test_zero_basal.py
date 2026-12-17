@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -19,6 +20,21 @@ from nightscout import NightscoutUploader  # noqa: E402
 from test_dedup import FakeNightscout  # noqa: E402
 
 TZ = ZoneInfo("Europe/Berlin")
+DAY0 = datetime(2026, 12, 17, tzinfo=TZ)
+
+
+def epoch(local):
+    h, mi, se = (int(x) for x in local.split(":"))
+    return int((DAY0 + timedelta(hours=h, minutes=mi, seconds=se)).timestamp() * 1000)
+
+
+def history(state="AUTO_BASAL", start="00:00:00", end="23:59:00", suspended=False):
+    """Per-poll SmartGuard state every 5 minutes, as cl2ns records it."""
+    out, t = [], epoch(start)
+    while t <= epoch(end):
+        out.append([t, state, suspended])
+        t += 300_000
+    return out
 
 
 def m(kind, local, **values):
@@ -47,6 +63,7 @@ class ZeroBasalTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.up = NightscoutUploader("http://ns.test", "secret", data_dir=self.tmp.name)
+        self.up.mode_history = history()
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -90,6 +107,19 @@ class ZeroBasalTest(unittest.TestCase):
 
     def test_gap_over_limit_is_not_filled(self):
         self.assertEqual(self.zeros([delivery("01:00:00"), delivery("07:30:00")]), [])
+
+    def test_no_fill_in_safe_basal(self):
+        self.up.mode_history = history(end="05:20:00") + history("SAFE_BASAL", "05:25:00", "05:30:00") + \
+            history(start="05:35:00")
+        self.assertEqual(self.zeros([delivery("05:14:50"), delivery("05:39:51")]), [])
+
+    def test_no_fill_without_recorded_state(self):
+        self.up.mode_history = []
+        self.assertEqual(self.zeros([delivery("05:14:50"), delivery("05:39:51")]), [])
+
+    def test_no_fill_across_hole_in_recorded_state(self):
+        self.up.mode_history = history(end="05:15:00") + history(start="05:35:00")
+        self.assertEqual(self.zeros([delivery("05:14:50"), delivery("05:39:51")]), [])
 
     def test_repeated_shifted_polls_post_each_zero_slot_once(self):
         ns = FakeNightscout()
