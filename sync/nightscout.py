@@ -631,6 +631,28 @@ class NightscoutUploader:
             except Exception as e:
                 _LOGGER.debug(f"Could not calculate sensor start treatment: {e}")
 
+        # Diagnostic (Holden deploy branch only): what CareLink sends for SmartGuard slots.
+        # Counts and field names only, no values.
+        try:
+            type_counts = {}
+            ab_keys, ab_zero, ab_missing = set(), 0, 0
+            for m in markers:
+                m_type = m.get("type", "?")
+                type_counts[m_type] = type_counts.get(m_type, 0) + 1
+                if m_type == "AUTO_BASAL_DELIVERY":
+                    vals = m.get("data", {}).get("dataValues", {}) or {}
+                    ab_keys.update(vals.keys())
+                    if "bolusAmount" not in vals:
+                        ab_missing += 1
+                    elif float(vals.get("bolusAmount") or 0) == 0:
+                        ab_zero += 1
+            _LOGGER.info(
+                f"Marker diagnostic: types={dict(sorted(type_counts.items()))} | "
+                f"AUTO_BASAL_DELIVERY zero={ab_zero} no_amount={ab_missing} fields={sorted(ab_keys)}"
+            )
+        except Exception as e:
+            _LOGGER.debug(f"Marker diagnostic failed: {e}")
+
         # 2. Carelink Event Markers
         for m in markers:
             try:
