@@ -650,6 +650,39 @@ class NightscoutUploader:
                 f"Marker diagnostic: types={dict(sorted(type_counts.items()))} | "
                 f"AUTO_BASAL_DELIVERY zero={ab_zero} no_amount={ab_missing} fields={sorted(ab_keys)}"
             )
+            # Bolus markers: field names and categorical values only, no amounts. A marker is
+            # logged on its own when it is not a plain finished bolus (delivered != programmed,
+            # or any extended/duration field present, or a non-default bolus type).
+            ins = [m for m in markers if m.get("type") == "INSULIN"]
+            ins_keys, ins_types = set(), {}
+            for m in ins:
+                vals = m.get("data", {}).get("dataValues", {}) or {}
+                ins_keys.update(vals.keys())
+                cat = f"{vals.get('bolusType', '-')}/{vals.get('activationType', '-')}"
+                ins_types[cat] = ins_types.get(cat, 0) + 1
+            _LOGGER.info(f"Marker diagnostic: INSULIN n={len(ins)} types={ins_types} fields={sorted(ins_keys)}")
+            for m in ins:
+                vals = m.get("data", {}).get("dataValues", {}) or {}
+                def same(a, b):
+                    if a not in vals or b not in vals:
+                        return "n/a"
+                    try:
+                        return str(float(vals[a]) == float(vals[b]))
+                    except (TypeError, ValueError):
+                        return "?"
+                extended = sorted(k for k in vals if "xtended" in k or "uration" in k or "quare" in k)
+                fast_same = same("deliveredFastAmount", "programmedFastAmount")
+                ext_same = same("deliveredExtendedAmount", "programmedExtendedAmount")
+                plain = fast_same in ("True", "n/a") and not extended
+                if not plain:
+                    flags = {k: v for k, v in vals.items()
+                             if isinstance(v, bool) or (isinstance(v, str) and not v.replace(".", "", 1).isdigit())}
+                    _LOGGER.info(
+                        f"Marker diagnostic: INSULIN {m.get('timestamp') or m.get('dateTime')} "
+                        f"fast_delivered==programmed={fast_same} ext_delivered==programmed={ext_same} "
+                        f"extended_fields={extended} flags={json.dumps(flags, default=str)[:300]}"
+                    )
+
             # Mode-change and suspend markers in full (status values, no amounts), oldest first.
             for m in sorted((m for m in markers if m.get("type") in ("AUTO_MODE_STATUS", "LOW_GLUCOSE_SUSPENDED")),
                             key=lambda m: str(m.get("dateTime") or m.get("timestamp") or "")):
