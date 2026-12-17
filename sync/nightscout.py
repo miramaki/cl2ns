@@ -592,6 +592,9 @@ class NightscoutUploader:
                     or treatment.get("absolute", 0) > 0
                     or treatment.get("glucose", 0) > 0
                     or treatment.get("eventType") in ("Sensor Change", "Sensor Calibration", "Announcement")
+                    # A SmartGuard slot that delivered 0 U is a real 0 U/h basal. Dropping it would make
+                    # Nightscout draw the profile basal for those 5 minutes instead.
+                    or (m_type == "AUTO_BASAL_DELIVERY" and "bolusAmount" in data_vals)
                 ):
                     treatments.append(treatment)
             except Exception as e:
