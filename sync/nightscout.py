@@ -653,10 +653,12 @@ class NightscoutUploader:
             # Mode-change and suspend markers in full (status values, no amounts), oldest first.
             for m in sorted((m for m in markers if m.get("type") in ("AUTO_MODE_STATUS", "LOW_GLUCOSE_SUSPENDED")),
                             key=lambda m: str(m.get("dateTime") or m.get("timestamp") or "")):
-                other = {k: v for k, v in m.items() if k not in ("data", "type")}
+                other = {k: v for k, v in m.items() if k not in ("data", "type", "views", "displayTime")}
+                data_other = {k: v for k, v in (m.get("data") or {}).items() if k != "dataValues"}
                 _LOGGER.info(
                     f"Marker diagnostic: {m.get('type')} "
-                    f"{str(json.dumps({'marker': other, 'dataValues': m.get('data', {}).get('dataValues', {})}, default=str))[:500]}"
+                    f"dataValues={json.dumps(m.get('data', {}).get('dataValues', {}), default=str)[:400]} "
+                    f"data={json.dumps(data_other, default=str)[:200]} marker={json.dumps(other, default=str)[:200]}"
                 )
         except Exception as e:
             _LOGGER.debug(f"Marker diagnostic failed: {e}")
