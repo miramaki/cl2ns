@@ -650,6 +650,14 @@ class NightscoutUploader:
                 f"Marker diagnostic: types={dict(sorted(type_counts.items()))} | "
                 f"AUTO_BASAL_DELIVERY zero={ab_zero} no_amount={ab_missing} fields={sorted(ab_keys)}"
             )
+            # Mode-change and suspend markers in full (status values, no amounts), oldest first.
+            for m in sorted((m for m in markers if m.get("type") in ("AUTO_MODE_STATUS", "LOW_GLUCOSE_SUSPENDED")),
+                            key=lambda m: str(m.get("dateTime") or m.get("timestamp") or "")):
+                other = {k: v for k, v in m.items() if k not in ("data", "type")}
+                _LOGGER.info(
+                    f"Marker diagnostic: {m.get('type')} "
+                    f"{str(json.dumps({'marker': other, 'dataValues': m.get('data', {}).get('dataValues', {})}, default=str))[:500]}"
+                )
         except Exception as e:
             _LOGGER.debug(f"Marker diagnostic failed: {e}")
 
