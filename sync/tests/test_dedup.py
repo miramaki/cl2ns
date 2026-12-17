@@ -47,6 +47,8 @@ class FakeNightscout:
                 and q.get("find[created_at][$gte]") <= t["created_at"] <= q.get("find[created_at][$lte]")
             ]
             return httpx.Response(200, json=hits)
+        if request.method == "POST" and request.url.path in ("/api/v1/devicestatus", "/api/v1/entries"):
+            return httpx.Response(200, json=[])
         return httpx.Response(404)
 
 

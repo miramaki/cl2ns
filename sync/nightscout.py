@@ -24,6 +24,10 @@ DEDUP_RETENTION_HOURS = 25
 # the same type, amounts and notes within this window is the same event. Two genuine identical
 # boluses, BG readings or 5-minute auto-basal slots cannot occur this close together.
 WOBBLE_TOLERANCE_MS = 10000
+# SmartGuard delivers (or skips) auto basal every 5 minutes. CareLink sends no marker for a slot
+# that delivered nothing, nor for a slot used by an auto-correction instead.
+SMARTGUARD_SLOT_MS = 300_000
+SMARTGUARD_MAX_FILL_MS = 6 * 3600_000
 
 
 class NightscoutError(Exception):
@@ -770,6 +774,9 @@ class NightscoutUploader:
             except Exception as e:
                 _LOGGER.debug(f"Skipping unparseable marker: {e}")
 
+        # 2b. SmartGuard slots without delivery, and suspends on low, as 0 U/h temp basals
+        treatments.extend(self._zero_basal_treatments(markers, tz))
+
         # 3. Forward Pump Alerts as Announcements / Notes
         alarms_to_process = []
         last_alarm = data.get("lastAlarm")
@@ -838,6 +845,69 @@ class NightscoutUploader:
                 merged[key]["eventType"] = "Meal Bolus"
 
         return list(merged.values())
+
+    def _zero_basal_treatments(self, markers: list, tz: ZoneInfo) -> list:
+        """0 U/h temp basals for SmartGuard slots without a delivery marker and for suspends on low.
+
+        Without them Nightscout draws the profile basal where the pump delivered nothing.
+
+        * Between two consecutive AUTO_BASAL_DELIVERY markers, every missing 5-minute slot is 0 U/h,
+          unless an AUTO_MODE_STATUS or LOW_GLUCOSE_SUSPENDED marker lies inside the gap (SmartGuard
+          may have been off or delivery suspended) or the gap exceeds SMARTGUARD_MAX_FILL_MS. The
+          markers CareLink places at the start of its rolling window precede every delivery, so they
+          can never fall inside a gap.
+        * A LOW_GLUCOSE_SUSPENDED marker with deliverySuspended=true followed by one with false is a
+          suspend: one 0 U/h temp basal for that span. A suspend without its end yet, or starting at
+          the window start (whose time moves every poll), is not posted.
+        """
+        def epoch(m):
+            ts_field = m.get("dateTime") or m.get("timestamp") or m.get("datetime")
+            if not ts_field:
+                return None
+            try:
+                return self._parse_timestamp(ts_field, tz)[0]
+            except Exception:
+                return None
+
+        def zero_basal(start_ms: int, minutes: float, notes: str) -> dict:
+            local = datetime.fromtimestamp(start_ms / 1000, tz=timezone.utc).astimezone(tz)
+            return {"timestamp": int(start_ms), "created_at": local.isoformat(), "enteredBy": USER_AGENT,
+                    "eventType": "Temp Basal", "absolute": 0.0, "duration": minutes, "notes": notes}
+
+        deliveries = sorted(t for t in (epoch(m) for m in markers if m.get("type") == "AUTO_BASAL_DELIVERY") if t)
+        boundaries = sorted(t for t in (epoch(m) for m in markers
+                                        if m.get("type") in ("AUTO_MODE_STATUS", "LOW_GLUCOSE_SUSPENDED")) if t)
+        window_start = min((t for t in (epoch(m) for m in markers) if t), default=None)
+        out = []
+
+        for a, b in zip(deliveries, deliveries[1:]):
+            gap = b - a
+            if gap <= SMARTGUARD_SLOT_MS * 1.5:
+                continue
+            if any(a < t < b for t in boundaries):
+                continue
+            if gap > SMARTGUARD_MAX_FILL_MS:
+                _LOGGER.info(f"SmartGuard gap of {gap / 60000:.0f} min not filled (over limit)")
+                continue
+            slot = a + SMARTGUARD_SLOT_MS
+            while slot < b - SMARTGUARD_SLOT_MS / 2:
+                out.append(zero_basal(slot, 5, "SmartGuard: no delivery in this slot (0 U)"))
+                slot += SMARTGUARD_SLOT_MS
+
+        suspends = sorted(
+            (t, (m.get("data", {}).get("dataValues", {}) or {}).get("deliverySuspended"))
+            for m in markers if m.get("type") == "LOW_GLUCOSE_SUSPENDED"
+            for t in [epoch(m)] if t
+        )
+        start = None
+        for t, suspended in suspends:
+            if suspended is True and start is None:
+                start = t
+            elif suspended is False and start is not None:
+                if window_start is None or start - window_start > 60_000:
+                    out.append(zero_basal(start, round((t - start) / 60000, 1), "Suspended on low glucose"))
+                start = None
+        return out
 
     @staticmethod
     def _find_meal_bolus_partner(merged: dict, t: dict) -> str | None:
