@@ -799,7 +799,10 @@ class NightscoutUploader:
         for t in treatments:
             bucket = (
                 t["eventType"]
-                if t["eventType"] in ("Temp Basal", "BG Check", "Sensor Calibration", "Sensor Change", "Announcement")
+                # Auto-corrections are never merged: folding one into a meal or user bolus would turn
+                # automatic insulin into "own" insulin (or overwrite one of the two amounts).
+                if t["eventType"] in ("Temp Basal", "BG Check", "Sensor Calibration", "Sensor Change", "Announcement",
+                                      "Correction Bolus")
                 else "MEAL_BOLUS"
             )
             key = f"{bucket}_{t['created_at']}"

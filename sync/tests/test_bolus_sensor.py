@@ -71,6 +71,19 @@ class BolusAndSensorTest(unittest.TestCase):
                                      deliveredExtendedAmount=1.5, programmedExtendedAmount=1.5)]})
         self.assertEqual([t["insulin"] for t in self.ns.treatments], [3.5])
 
+    def test_auto_correction_in_same_second_is_never_merged(self):
+        auto = bolus("12:00:00", 0.3, 0.3, True, activationType="AUTOCORRECTION")
+        self.poll({"markers": [meal("12:00:00", 40), bolus("12:00:00", 4.0, 4.0, True), auto]})
+        rows = sorted((t["eventType"], t.get("carbs"), t.get("insulin"), t.get("notes")) for t in self.ns.treatments)
+        self.assertEqual(rows, [("Correction Bolus", None, 0.3, "SmartGuard Auto-Correction"),
+                                ("Meal Bolus", 40, 4.0, None)])
+
+    def test_auto_correction_next_to_meal_stays_separate(self):
+        auto = bolus("12:00:01", 0.3, 0.3, True, activationType="AUTOCORRECTION")
+        self.poll({"markers": [meal("12:00:01", 20), auto]})
+        rows = sorted((t["eventType"], t.get("carbs"), t.get("insulin")) for t in self.ns.treatments)
+        self.assertEqual(rows, [("Carb Correction", 20, None), ("Correction Bolus", None, 0.3)])
+
     def test_sensor_change_drift_posts_one_row(self):
         # Remaining time and the reading time do not move in step, so the computed start drifts.
         self.poll(sensor_payload("08:00:00", 10080 - 480))   # start 00:00
